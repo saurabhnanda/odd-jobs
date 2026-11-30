@@ -389,29 +389,30 @@ testJobScheduling appPool jobPool = testCase "job scheduling" $ do
       delaySeconds (Job.defaultPollingInterval + Seconds 2)
       assertJobIdStatus conn tname logRef "Job had a runAt date in the past. It should have been successful by now" Job.Success jobId
 
-testJobDeletion appPool jobPool = testCase "job immediae deletion" $ do
+testJobDeletion appPool jobPool = testCase "job deletion follows completion and retention" $
   withRandomTable jobPool $ \tname -> do
-    withNamedJobMonitor tname jobPool (\cfg -> cfg { Job.cfgDelayedJobDeletion = Just $ Job.defaultDelayedJobDeletion tname pinterval, Job.cfgDefaultMaxAttempts = 2 }) $ \_logRef -> do
+    succeeded <- newEmptyMVar
+    failed <- newEmptyMVar
+    let onFailed (_ :: SomeException) job _ = when (jobStatus job == Job.Failed) $ putMVar failed ()
+        config cfg = cfg { Job.cfgDefaultMaxAttempts = 2
+                         , Job.cfgPollingInterval = 1
+                         , Job.cfgDefaultRetryBackoff = const $ pure 0
+                         , Job.cfgOnJobSuccess = const $ putMVar succeeded ()
+                         , Job.cfgOnJobFailed = [Job.JobErrHandler onFailed]
+                         }
+    withNamedJobMonitor tname jobPool config $ \_ ->
       Pool.withResource appPool $ \conn -> do
-
-        let  assertDeletedJob msg jid =
-              Job.findJobByIdIO conn tname jid >>= \case
-                Nothing -> pure ()
-                Just _ -> assertFailure msg
-
         successJob <- Job.createJob conn tname (PayloadSucceed 0)
         failJob <- Job.createJob conn tname (PayloadAlwaysFail 0)
-        delaySeconds (Job.defaultPollingInterval * 3)
-
-        assertDeletedJob "Expecting successful job to be immediately deleted" (jobId successJob)
-
-        j <- ensureJobId conn tname (jobId failJob)
-        assertEqual "Exepcting job to be in Failed status" Job.Failed (jobStatus j)
-
-        delaySeconds (Job.defaultPollingInterval * 4)
-        assertDeletedJob "Expecting failed job to be deleted after adequate delay" (jobId failJob)
-  where
-    pinterval = show (Job.unSeconds Job.defaultPollingInterval) <> " seconds"
+        Timeout.timeout 5000000 (takeMVar succeeded) >>= assertEqual "success callback" (Just ())
+        Timeout.timeout 5000000 (takeMVar failed) >>= assertEqual "permanent failure callback" (Just ())
+        Job.findJobByIdIO conn tname (jobId successJob) >>= assertEqual "successful job was immediately deleted" Nothing
+        retained <- ensureJobId conn tname (jobId failJob)
+        assertEqual "permanent failure is retained" Job.Failed (jobStatus retained)
+        Job.defaultDelayedJobDeletion tname "5 seconds" conn >>= assertEqual "recent failure is retained" 0
+        void $ PGS.execute conn "UPDATE ? SET run_at=current_timestamp-interval '10 seconds' WHERE id=?" (tname, jobId failJob)
+        Job.defaultDelayedJobDeletion tname "5 seconds" conn >>= assertEqual "expired failure is deleted" 1
+        Job.findJobByIdIO conn tname (jobId failJob) >>= assertEqual "expired job is absent" Nothing
 
 testJobFailure appPool jobPool = testCase "job failure" $ do
   withNewJobMonitor jobPool $ \tname _logRef -> do

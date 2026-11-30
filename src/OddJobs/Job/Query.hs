@@ -26,24 +26,21 @@ jobPollingSql :: Query
 jobPollingSql = jobPollingSqlWithOrder FewestAttemptsFirst
 
 jobPollingSqlWithOrder :: JobOrdering -> Query
-jobPollingSqlWithOrder ordering = claimOne $
-  "select id from ? where (run_at<=? AND ((status in ?) OR (status = ? and locked_at<?))) \
-  \ ORDER BY " <> jobOrderClause ordering <> " LIMIT 1 FOR UPDATE"
+jobPollingSqlWithOrder ordering = claimOne ordering ""
 
 jobPollingWithResourceSql :: Query
 jobPollingWithResourceSql = jobPollingWithResourceSqlWithOrder FewestAttemptsFirst
 
 jobPollingWithResourceSqlWithOrder :: JobOrdering -> Query
-jobPollingWithResourceSqlWithOrder ordering = claimOne $
-  "select id from ? where (run_at<=? AND ((status in ?) OR (status = ? and locked_at<?))) \
-  \ AND ?(id) ORDER BY " <> jobOrderClause ordering <> " LIMIT 1 FOR UPDATE"
+jobPollingWithResourceSqlWithOrder ordering = claimOne ordering " AND ?(id) "
 
 -- The row-locking CTE keeps the selected identity stable even if the UPDATE's
 -- plan rescans its membership test. Preserve the public placeholder order.
-claimOne :: Query -> Query
-claimOne selection =
+claimOne :: JobOrdering -> Query -> Query
+claimOne ordering resources =
   "update ? set status = ?, locked_at = ?, locked_by = ?, attempts=attempts+1 \
-  \ WHERE id in (WITH next_job AS (" <> selection <> ") SELECT id FROM next_job) RETURNING id"
+  \ WHERE id in (WITH next_job AS (select id from ? where (run_at<=? AND ((status in ?) OR (status = ? and locked_at<?))) " <>
+  resources <> " ORDER BY " <> jobOrderClause ordering <> " LIMIT 1 FOR UPDATE) SELECT id FROM next_job) RETURNING id"
 
 jobOrderClause :: JobOrdering -> Query
 jobOrderClause FewestAttemptsFirst = "attempts ASC, run_at ASC"
