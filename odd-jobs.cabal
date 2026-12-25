@@ -101,7 +101,6 @@ library
     , text
     , text-conversions
     , time
-    , timing-convenience
     , unix
     , unliftio
     , unliftio-core
@@ -167,7 +166,6 @@ executable devel
     , text
     , text-conversions
     , time
-    , timing-convenience
     , unix
     , unliftio
     , unliftio-core
@@ -221,7 +219,6 @@ executable odd-jobs-cli-example
     , text
     , text-conversions
     , time
-    , timing-convenience
     , unix
     , unliftio
     , unliftio-core

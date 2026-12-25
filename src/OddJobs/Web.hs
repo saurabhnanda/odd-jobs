@@ -28,7 +28,6 @@ import Data.String.Conv
 import Data.List as DL hiding (filter, and)
 import Control.Monad
 import Data.Time.Format.Human (humanReadableTime')
-import Data.Time.Convenience (timeSince, Unit(..), Direction(..))
 import Data.Text.Conversions (fromText, toText)
 import Prelude hiding (filter, and)
 
