@@ -14,7 +14,7 @@ import Data.Text.Conversions
 import Database.PostgreSQL.Simple.FromField as FromField
 import Database.PostgreSQL.Simple.ToField as ToField
 import Database.PostgreSQL.Simple.FromRow as FromRow
-import Data.Time
+import Data.Time hiding (Seconds)
 import UnliftIO.Exception
 import Data.Text (Text)
 import GHC.Generics

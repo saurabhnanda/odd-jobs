@@ -107,7 +107,7 @@ import Data.Proxy
 import Control.Monad.Trans.Control
 import Control.Monad.IO.Unlift (MonadUnliftIO, withRunInIO, liftIO)
 import Data.Text.Conversions
-import Data.Time
+import Data.Time hiding (Seconds)
 import Data.Aeson hiding (Success)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as Aeson (Parser, parseMaybe)

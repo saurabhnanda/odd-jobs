@@ -4,7 +4,7 @@ module OddJobs.Web where
 
 import OddJobs.Types
 import OddJobs.Job as Job
-import Data.Time
+import Data.Time hiding (Seconds)
 import Data.Aeson as Aeson
 import qualified Data.Text as T
 import Data.Text (Text)
