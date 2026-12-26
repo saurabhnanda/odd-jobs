@@ -79,7 +79,6 @@ dependencies:
   - string-conv
   - hostname
   - lucid
-  - timing-convenience
   - friendly-time
   - servant
   - servant-server
@@ -142,6 +141,7 @@ tests:
     dependencies:
       - tasty
       - tasty-discover
+      - timing-convenience
       - hedgehog
       - tasty-hedgehog
       - tasty-hunit

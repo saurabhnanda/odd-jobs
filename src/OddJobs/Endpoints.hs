@@ -29,7 +29,7 @@ import Data.Pool as Pool
 import Control.Monad.Reader
 import Data.String.Conv (toS)
 import Control.Monad.Except
-import Data.Time as Time
+import Data.Time as Time hiding (Seconds)
 import Data.Aeson as Aeson
 import qualified Data.HashMap.Strict as HM
 import GHC.Exts (toList)

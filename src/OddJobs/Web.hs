@@ -4,7 +4,7 @@ module OddJobs.Web where
 
 import OddJobs.Types
 import OddJobs.Job as Job
-import Data.Time
+import Data.Time hiding (Seconds)
 import Data.Aeson as Aeson
 import qualified Data.Text as T
 import Data.Text (Text)
@@ -28,7 +28,6 @@ import Data.String.Conv
 import Data.List as DL hiding (filter, and)
 import Control.Monad
 import Data.Time.Format.Human (humanReadableTime')
-import Data.Time.Convenience (timeSince, Unit(..), Direction(..))
 import Data.Text.Conversions (fromText, toText)
 import Prelude hiding (filter, and)
 
