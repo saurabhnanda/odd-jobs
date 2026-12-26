@@ -9,6 +9,7 @@ import Control.Monad.Trans.Control
 import Test.Tasty as Tasty
 import qualified OddJobs.Migrations as Migrations
 import qualified OddJobs.Job as Job
+import qualified OddJobs.Job.Query as Query
 import Database.PostgreSQL.Simple as PGS
 import Data.Functor (void)
 import Data.Pool as Pool
@@ -46,9 +47,11 @@ import Data.Ord (comparing, Down(..))
 import Data.Maybe (fromMaybe)
 import qualified OddJobs.ConfigBuilder as Job
 import UnliftIO
+import UnliftIO.Concurrent (threadDelay)
 import Control.Exception (ArithException)
 import Data.Bifunctor(first)
 import System.Environment (lookupEnv)
+import qualified System.Timeout as Timeout
 
 $(Aeson.deriveJSON Aeson.defaultOptions ''Seconds)
 
@@ -90,6 +93,10 @@ tests appPool jobPool = testGroup "All tests"
                              , testEnsureShutdown appPool jobPool
                              , testGracefulShutdown appPool jobPool
                              , testPushFailedJobEndQueue jobPool
+                             , testSingleClaim jobPool
+                             , testEarliestRunAtOrder jobPool
+                             , testNotificationOrdering jobPool
+                             , testSaturatedPoller jobPool
                              , testRetryBackoff appPool jobPool
                              , testJobDeletion appPool jobPool
                              , testGroup "callback tests"
@@ -382,29 +389,30 @@ testJobScheduling appPool jobPool = testCase "job scheduling" $ do
       delaySeconds (Job.defaultPollingInterval + Seconds 2)
       assertJobIdStatus conn tname logRef "Job had a runAt date in the past. It should have been successful by now" Job.Success jobId
 
-testJobDeletion appPool jobPool = testCase "job immediae deletion" $ do
+testJobDeletion appPool jobPool = testCase "job deletion follows completion and retention" $
   withRandomTable jobPool $ \tname -> do
-    withNamedJobMonitor tname jobPool (\cfg -> cfg { Job.cfgDelayedJobDeletion = Just $ Job.defaultDelayedJobDeletion tname pinterval, Job.cfgDefaultMaxAttempts = 2 }) $ \_logRef -> do
+    succeeded <- newEmptyMVar
+    failed <- newEmptyMVar
+    let onFailed (_ :: SomeException) job _ = when (jobStatus job == Job.Failed) $ putMVar failed ()
+        config cfg = cfg { Job.cfgDefaultMaxAttempts = 2
+                         , Job.cfgPollingInterval = 1
+                         , Job.cfgDefaultRetryBackoff = const $ pure 0
+                         , Job.cfgOnJobSuccess = const $ putMVar succeeded ()
+                         , Job.cfgOnJobFailed = [Job.JobErrHandler onFailed]
+                         }
+    withNamedJobMonitor tname jobPool config $ \_ ->
       Pool.withResource appPool $ \conn -> do
-
-        let  assertDeletedJob msg jid =
-              Job.findJobByIdIO conn tname jid >>= \case
-                Nothing -> pure ()
-                Just _ -> assertFailure msg
-
         successJob <- Job.createJob conn tname (PayloadSucceed 0)
         failJob <- Job.createJob conn tname (PayloadAlwaysFail 0)
-        delaySeconds (Job.defaultPollingInterval * 3)
-
-        assertDeletedJob "Expecting successful job to be immediately deleted" (jobId successJob)
-
-        j <- ensureJobId conn tname (jobId failJob)
-        assertEqual "Exepcting job to be in Failed status" Job.Failed (jobStatus j)
-
-        delaySeconds (Job.defaultPollingInterval * 4)
-        assertDeletedJob "Expecting failed job to be deleted after adequate delay" (jobId failJob)
-  where
-    pinterval = show (Job.unSeconds Job.defaultPollingInterval) <> " seconds"
+        Timeout.timeout 5000000 (takeMVar succeeded) >>= assertEqual "success callback" (Just ())
+        Timeout.timeout 5000000 (takeMVar failed) >>= assertEqual "permanent failure callback" (Just ())
+        Job.findJobByIdIO conn tname (jobId successJob) >>= assertEqual "successful job was immediately deleted" Nothing
+        retained <- ensureJobId conn tname (jobId failJob)
+        assertEqual "permanent failure is retained" Job.Failed (jobStatus retained)
+        Job.defaultDelayedJobDeletion tname "5 seconds" conn >>= assertEqual "recent failure is retained" 0
+        void $ PGS.execute conn "UPDATE ? SET run_at=current_timestamp-interval '10 seconds' WHERE id=?" (tname, jobId failJob)
+        Job.defaultDelayedJobDeletion tname "5 seconds" conn >>= assertEqual "expired failure is deleted" 1
+        Job.findJobByIdIO conn tname (jobId failJob) >>= assertEqual "expired job is absent" Nothing
 
 testJobFailure appPool jobPool = testCase "job failure" $ do
   withNewJobMonitor jobPool $ \tname _logRef -> do
@@ -426,6 +434,122 @@ testPushFailedJobEndQueue jobPool = testCase "testPushFailedJobEndQueue" $ do
       assertEqual
         "Expecting the current job to be 2 since job 1 has been modified"
         (jobId job2) resId
+
+testSingleClaim :: Pool Connection -> TestTree
+testSingleClaim jobPool = testCase "each poll claims one stable identity" $
+  forM_ [Job.FewestAttemptsFirst, Job.EarliestRunAtFirst] $ \ordering ->
+    withRandomTable jobPool $ \tname ->
+      withRandomResourceTables 10 jobPool tname $ \resources ->
+        Pool.withResource jobPool $ \conn -> do
+          now <- getCurrentTime
+          old <- Job.createJob conn tname (PayloadSucceed 0)
+          void $ replicateM 2 (Job.createJob conn tname (PayloadSucceed 0))
+          forM_ [(window, resourceAware) | window <- [0, 30], resourceAware <- [False, True]] $ \(window, resourceAware) -> do
+            void $ PGS.execute conn "UPDATE ? SET status='queued', attempts=0, run_at=?, locked_at=NULL, locked_by=NULL" (tname, addUTCTime (-1) now)
+            void $ PGS.execute conn "UPDATE ? SET status='retry', attempts=9, run_at=? WHERE id=?" (tname, addUTCTime (-2) now, jobId old)
+            let poll :: IO [Only JobId]
+                poll = if resourceAware
+                  then PGS.query conn (Query.jobPollingWithResourceSqlWithOrder ordering) (tname, Job.Locked, now, "single-claim" :: String, tname, now, In [Job.Queued, Job.Retry], Job.Locked, addUTCTime (negate window) now, Job.resCfgCheckResourceFunction resources)
+                  else PGS.query conn (Query.jobPollingSqlWithOrder ordering) (tname, Job.Locked, now, "single-claim" :: String, tname, now, In [Job.Queued, Job.Retry], Job.Locked, addUTCTime (negate window) now)
+            claimed <- poll
+            assertEqual "first claim has one identity" 1 (length claimed)
+            case ordering of
+              Job.EarliestRunAtFirst -> assertEqual "oldest retry retains priority" [Only $ jobId old] claimed
+              Job.FewestAttemptsFirst -> assertBool "fresh jobs retain priority" (Only (jobId old) `notElem` claimed)
+            remaining <- replicateM 2 poll
+            assertEqual "later claims each own one identity" [1, 1] (map length remaining)
+            poll >>= assertEqual "a fully claimed queue has no eligible job" []
+
+testEarliestRunAtOrder :: Pool Connection -> TestTree
+testEarliestRunAtOrder jobPool = testCase "earliest scheduled retries and expired locks run before fresh jobs" $
+  forM_ [Job.Retry, Job.Locked] $ \status ->
+    withRandomTable jobPool $ \tname -> do
+      now <- getCurrentTime
+      old <- Pool.withResource jobPool $ \conn -> do
+        old <- Job.scheduleJob conn tname (PayloadSucceed 0) (addUTCTime (-3600) now)
+        _ <- Job.saveJobIO conn tname old
+          { jobStatus = status, jobAttempts = 1
+          , jobLockedAt = if status == Job.Locked then Just (addUTCTime (-1800) now) else Nothing
+          , jobLockedBy = if status == Job.Locked then Just (Job.JobRunnerName "dead-worker") else Nothing
+          }
+        _ <- Job.createJob conn tname (PayloadSucceed 0)
+        pure old
+      selected <- newEmptyMVar
+      threads <- newIORef mempty
+      let config = Job.mkConfig (\_ _ -> pure ()) tname jobPool Job.UnlimitedConcurrentJobs
+            (putMVar selected . jobId) (\cfg -> cfg { Job.cfgJobOrdering = Job.EarliestRunAtFirst })
+          env = Job.RunnerEnv { Job.envConfig = config, Job.envJobThreadsRef = threads }
+      started <- runReaderT (Job.pollRunJob "fairness-test" Nothing) env
+      case started of
+        Nothing -> assertFailure "expected an eligible job"
+        Just worker -> do
+          wait worker
+          actual <- takeMVar selected
+          assertEqual "overdue work must not starve behind attempt-zero jobs" (jobId old) actual
+
+testNotificationOrdering :: Pool Connection -> TestTree
+testNotificationOrdering jobPool = testCase "notifications respect earliest scheduled ordering" $
+  withRandomTable jobPool $ \tname -> do
+    now <- getCurrentTime
+    old <- Pool.withResource jobPool $ \conn -> do
+      job <- Job.scheduleJob conn tname (PayloadSucceed 0) (addUTCTime (-3600) now)
+      Job.saveJobIO conn tname job { jobStatus = Job.Retry, jobAttempts = 1 }
+    events <- newIORef []
+    ready <- newEmptyMVar
+    selected <- newEmptyMVar
+    completed <- newEmptyMVar
+    threads <- newIORef mempty
+    let logger _ event = do
+          atomicModifyIORef' events (\xs -> (event:xs, ()))
+          case event of
+            Job.LogText "[LISTEN/NOTIFY] Event loop" -> void $ tryPutMVar ready ()
+            _ -> pure ()
+        config = Job.mkConfig logger tname jobPool Job.UnlimitedConcurrentJobs
+          (putMVar selected . jobId)
+          (\cfg -> cfg { Job.cfgJobOrdering = Job.EarliestRunAtFirst
+                        , Job.cfgOnJobSuccess = \_ -> void $ tryPutMVar completed () })
+        env = Job.RunnerEnv { Job.envConfig = config, Job.envJobThreadsRef = threads }
+    withAsync (runReaderT Job.jobEventListener env) $ \listener -> do
+      listening <- Timeout.timeout 5000000 (takeMVar ready)
+      assertEqual "listener must subscribe before the new job is created" (Just ()) listening
+      _ <- Pool.withResource jobPool $ \conn -> Job.createJob conn tname (PayloadSucceed 0)
+      actual <- Timeout.timeout 5000000 (takeMVar selected)
+      logs <- readIORef events
+      listenerState <- poll listener
+      assertEqual ("notification must wake the oldest eligible job: " <> show logs <> "; listener=" <> show listenerState) (Just $ jobId old) actual
+      finished <- Timeout.timeout 5000000 (takeMVar completed)
+      assertEqual "selected job must finish before table cleanup" (Just ()) finished
+
+testSaturatedPoller :: Pool Connection -> TestTree
+testSaturatedPoller jobPool = testCase "saturated poller waits between capacity checks" $
+  withRandomTable jobPool $ \tname -> do
+    _ <- Pool.withResource jobPool $ \conn -> Job.createJob conn tname (PayloadSucceed 0)
+    started <- newEmptyMVar
+    release <- newEmptyMVar
+    busy <- newEmptyMVar
+    checks <- newIORef (0 :: Int)
+    threads <- newIORef mempty
+    let logger _ event = case event of
+          Job.LogText "NOT polling the job queue due to concurrency control" -> do
+            atomicModifyIORef' checks (\n -> (n + 1, ()))
+            void $ tryPutMVar busy ()
+          _ -> pure ()
+        config = Job.mkConfig logger tname jobPool (Job.MaxConcurrentJobs 1)
+          (\_ -> putMVar started () >> takeMVar release)
+          (\cfg -> cfg { Job.cfgPollingInterval = 1 })
+        env = Job.RunnerEnv { Job.envConfig = config, Job.envJobThreadsRef = threads }
+    runReaderT (Job.pollRunJob "saturated-test" Nothing) env >>= \case
+      Nothing -> assertFailure "expected the queued job to start"
+      Just worker -> flip finally (putMVar release () >> wait worker) $ do
+        running <- Timeout.timeout 5000000 (takeMVar started)
+        assertEqual "job must occupy the only slot" (Just ()) running
+        withAsync (runReaderT Job.jobPoller env) $ \_ -> do
+          saturated <- Timeout.timeout 5000000 (takeMVar busy)
+          assertEqual "poller must observe the occupied slot" (Just ()) saturated
+          threadDelay 200000
+          count <- readIORef checks
+          assertEqual "capacity checks must respect the one-second polling interval" 1 count
+
 
 testOnJobFailed appPool jobPool = testCase "job error handler" $ do
   withRandomTable jobPool $ \tname -> do

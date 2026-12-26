@@ -4,7 +4,9 @@
 --   see https://gitlab.haskell.org/ghc/ghc/-/issues/16520
 module OddJobs.Job.Query
   ( jobPollingSql
+  , jobPollingSqlWithOrder
   , jobPollingWithResourceSql
+  , jobPollingWithResourceSqlWithOrder
   , killJobPollingSql
   , qWithResources
   , createJobQuery
@@ -16,22 +18,33 @@ module OddJobs.Job.Query
 where
 
 import Database.PostgreSQL.Simple(Query)
+import OddJobs.Types (JobOrdering(..))
 import Data.String
 
 -- | Ref: 'jobPoller'
 jobPollingSql :: Query
-jobPollingSql =
-  "update ? set status = ?, locked_at = ?, locked_by = ?, attempts=attempts+1 \
-  \ WHERE id in (select id from ? where (run_at<=? AND ((status in ?) OR (status = ? and locked_at<?))) \
-  \ ORDER BY attempts ASC, run_at ASC LIMIT 1 FOR UPDATE) RETURNING id"
+jobPollingSql = jobPollingSqlWithOrder FewestAttemptsFirst
+
+jobPollingSqlWithOrder :: JobOrdering -> Query
+jobPollingSqlWithOrder ordering = claimOne ordering ""
 
 jobPollingWithResourceSql :: Query
-jobPollingWithResourceSql =
-  " UPDATE ? SET status = ?, locked_at = ?, locked_by = ?, attempts = attempts + 1 \
-  \ WHERE id in (select id from ? where (run_at<=? AND ((status in ?) OR (status = ? and locked_at<?))) \
-  \ AND ?(id) \
-  \ ORDER BY attempts ASC, run_at ASC LIMIT 1) \
-  \ RETURNING id"
+jobPollingWithResourceSql = jobPollingWithResourceSqlWithOrder FewestAttemptsFirst
+
+jobPollingWithResourceSqlWithOrder :: JobOrdering -> Query
+jobPollingWithResourceSqlWithOrder ordering = claimOne ordering " AND ?(id) "
+
+-- The row-locking CTE keeps the selected identity stable even if the UPDATE's
+-- plan rescans its membership test. Preserve the public placeholder order.
+claimOne :: JobOrdering -> Query -> Query
+claimOne ordering resources =
+  "update ? set status = ?, locked_at = ?, locked_by = ?, attempts=attempts+1 \
+  \ WHERE id in (WITH next_job AS (select id from ? where (run_at<=? AND ((status in ?) OR (status = ? and locked_at<?))) " <>
+  resources <> " ORDER BY " <> jobOrderClause ordering <> " LIMIT 1 FOR UPDATE) SELECT id FROM next_job) RETURNING id"
+
+jobOrderClause :: JobOrdering -> Query
+jobOrderClause FewestAttemptsFirst = "attempts ASC, run_at ASC"
+jobOrderClause EarliestRunAtFirst = "run_at ASC, attempts ASC"
 
 -- | Ref: 'killJobPoller'
 killJobPollingSql :: Query
