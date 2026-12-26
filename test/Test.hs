@@ -9,6 +9,7 @@ import Control.Monad.Trans.Control
 import Test.Tasty as Tasty
 import qualified OddJobs.Migrations as Migrations
 import qualified OddJobs.Job as Job
+import qualified OddJobs.Job.Query as Query
 import Database.PostgreSQL.Simple as PGS
 import Data.Functor (void)
 import Data.Pool as Pool
@@ -92,6 +93,7 @@ tests appPool jobPool = testGroup "All tests"
                              , testEnsureShutdown appPool jobPool
                              , testGracefulShutdown appPool jobPool
                              , testPushFailedJobEndQueue jobPool
+                             , testSingleClaim jobPool
                              , testEarliestRunAtOrder jobPool
                              , testNotificationOrdering jobPool
                              , testSaturatedPoller jobPool
@@ -431,6 +433,31 @@ testPushFailedJobEndQueue jobPool = testCase "testPushFailedJobEndQueue" $ do
       assertEqual
         "Expecting the current job to be 2 since job 1 has been modified"
         (jobId job2) resId
+
+testSingleClaim :: Pool Connection -> TestTree
+testSingleClaim jobPool = testCase "each poll claims one stable identity" $
+  forM_ [Job.FewestAttemptsFirst, Job.EarliestRunAtFirst] $ \ordering ->
+    withRandomTable jobPool $ \tname ->
+      withRandomResourceTables 10 jobPool tname $ \resources ->
+        Pool.withResource jobPool $ \conn -> do
+          now <- getCurrentTime
+          old <- Job.createJob conn tname (PayloadSucceed 0)
+          void $ replicateM 2 (Job.createJob conn tname (PayloadSucceed 0))
+          forM_ [(window, resourceAware) | window <- [0, 30], resourceAware <- [False, True]] $ \(window, resourceAware) -> do
+            void $ PGS.execute conn "UPDATE ? SET status='queued', attempts=0, run_at=?, locked_at=NULL, locked_by=NULL" (tname, addUTCTime (-1) now)
+            void $ PGS.execute conn "UPDATE ? SET status='retry', attempts=9, run_at=? WHERE id=?" (tname, addUTCTime (-2) now, jobId old)
+            let poll :: IO [Only JobId]
+                poll = if resourceAware
+                  then PGS.query conn (Query.jobPollingWithResourceSqlWithOrder ordering) (tname, Job.Locked, now, "single-claim" :: String, tname, now, In [Job.Queued, Job.Retry], Job.Locked, addUTCTime (negate window) now, Job.resCfgCheckResourceFunction resources)
+                  else PGS.query conn (Query.jobPollingSqlWithOrder ordering) (tname, Job.Locked, now, "single-claim" :: String, tname, now, In [Job.Queued, Job.Retry], Job.Locked, addUTCTime (negate window) now)
+            claimed <- poll
+            assertEqual "first claim has one identity" 1 (length claimed)
+            case ordering of
+              Job.EarliestRunAtFirst -> assertEqual "oldest retry retains priority" [Only $ jobId old] claimed
+              Job.FewestAttemptsFirst -> assertBool "fresh jobs retain priority" (Only (jobId old) `notElem` claimed)
+            remaining <- replicateM 2 poll
+            assertEqual "later claims each own one identity" [1, 1] (map length remaining)
+            poll >>= assertEqual "a fully claimed queue has no eligible job" []
 
 testEarliestRunAtOrder :: Pool Connection -> TestTree
 testEarliestRunAtOrder jobPool = testCase "earliest scheduled retries and expired locks run before fresh jobs" $
